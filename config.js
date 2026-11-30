@@ -29,6 +29,21 @@
 window.APP_CONFIG = {
   maxFaces: 3,
 
+  // 【美肌】内カメ（自撮り）で、肌をなめらかに・少し明るく見せます。画面のボタンでON/OFFできます。
+  //   enabled  : 最初からONにするか（true / false）
+  //   strength : なめらかさの強さ（0〜1。0.5が自然。上げると「盛れる」けれど不自然になります）
+  //   brighten : 肌を明るくする強さ（0〜0.3）
+  beauty: { enabled: true, strength: 0.5, brighten: 0.1 },
+
+  // 【画質】撮影した写真を、くっきり綺麗に仕上げます。
+  //   camera     : カメラから受け取る映像の大きさ（大きいほど綺麗ですが、古い端末では重くなります）
+  //   maxWidth   : 保存する写真の横幅の上限（元の映像より大きくはなりません）
+  //   jpeg       : 写真の画質（0〜1。0.95が高画質）
+  //   sharpen    : くっきり感（0〜1。0で無効）
+  //   contrast   : コントラスト（1で変更なし）
+  //   saturation : 色の鮮やかさ（1で変更なし）
+  quality: { camera: { width: 1920, height: 1080 }, maxWidth: 1440, jpeg: 0.95, sharpen: 0.35, contrast: 1.04, saturation: 1.05 },
+
   // 【位置情報の確認】お店の近くにいる人だけが、カメラを使えるようにします。
   //   lat / lng   : お店の緯度・経度。null のあいだは確認を行いません（開発中はそのままでOK）。
   //                 Googleマップでお店の場所を長押しすると、画面下に「34.xxxx, 135.xxxx」と出ます。
