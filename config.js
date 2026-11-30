@@ -54,7 +54,7 @@ window.APP_CONFIG = {
   //   enabled     : false にすると確認を止められます
   //   helpText    : 入れなかった人に出す一言（例: 'スタッフにお声がけください'）
   gate: {
-    enabled: true,
+    enabled: false,
     lat: 34.691695,
     lng: 135.507462,
     radius: 100,
