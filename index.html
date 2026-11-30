@@ -37,8 +37,12 @@
   .bar { position:fixed; left:0; right:0; bottom:0; display:flex; align-items:center; justify-content:space-between;
     padding:0 max(28px,env(safe-area-inset-right,0px)) calc(env(safe-area-inset-bottom,0px) + 22px) max(28px,env(safe-area-inset-left,0px)); }
   .bar .sp { width:64px; }
-  #flip { width:64px; height:64px; border-radius:50%; background:rgba(92,50,26,.78); color:var(--cream);
+  #flip, #beauty { width:64px; height:64px; border-radius:50%; background:rgba(92,50,26,.78); color:var(--cream);
     border:1.5px solid rgba(228,205,114,.7); font-family:var(--serif); font-size:12px; line-height:1.25; letter-spacing:.04em; }
+  #beauty { display:flex; flex-direction:column; align-items:center; justify-content:center; gap:1px; }
+  #beauty b { font-family:var(--sans); font-size:10.5px; letter-spacing:.08em; opacity:.85; }
+  #beauty[aria-pressed="true"] { background:linear-gradient(180deg,var(--gold-l),var(--gold) 60%,var(--gold-d)); color:var(--brown); border-color:#fff; }
+  #beauty[aria-pressed="true"] b { opacity:1; font-weight:700; }
   #shutter { width:78px; height:78px; border-radius:50%; background:var(--cream); border:5px solid var(--gold); box-shadow:0 0 0 3px rgba(92,50,26,.55); }
   #shutter:active { transform:scale(.94); }
   #flash { position:fixed; inset:0; background:#fff; opacity:0; pointer-events:none; transition:opacity .35s; }
@@ -157,7 +161,7 @@
 <div class="bar" id="bar" hidden>
   <button id="flip" aria-label="カメラ切り替え">カメラ<br>切替</button>
   <button id="shutter" aria-label="撮影"></button>
-  <div class="sp"></div>
+  <button id="beauty" aria-label="美肌 ON/OFF" aria-pressed="true"><span>美肌</span><b id="beautyState">ON</b></button>
 </div>
 <div id="flash"></div>
 
@@ -339,75 +343,118 @@ async function initLandmarker() {
   }
 }
 
-async function startCamera(mode) {
-  if (stream) stream.getTracks().forEach(t => t.stop());
-  stream = null; faces = []; states = []; lastVideoTime = -1;
-  stream = await navigator.mediaDevices.getUserMedia({
-    video: { facingMode: { ideal: mode }, width: { ideal: 1280 }, height: { ideal: 720 } },
+function openStream(mode, w, h) {
+  return navigator.mediaDevices.getUserMedia({
+    video: { facingMode: { ideal: mode }, width: { ideal: w }, height: { ideal: h }, frameRate: { ideal: 30 } },
     audio: false
   });
+}
+
+async function startCamera(mode) {
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = null; faces = []; states = []; beautyFaces = []; lastVideoTime = -1;
+  const W = QUALITY.camera.width, H = QUALITY.camera.height;
+  const portrait = window.innerHeight > window.innerWidth;
+  stream = await openStream(mode, W, H);
   vid.srcObject = stream;
   await vid.play();
+  // 縦持ちなのに映像が横向きで届く端末は、縦横を入れ替えて取り直す（縦長の画面を、映像の細い部分で埋めないため）
+  if (portrait && vid.videoWidth > vid.videoHeight) {
+    stream.getTracks().forEach(t => t.stop());
+    try { stream = await openStream(mode, H, W); }
+    catch (e) { stream = await openStream(mode, W, H); }
+    vid.srcObject = stream;
+    await vid.play();
+  }
   facing = mode;
+  $('beauty').style.visibility = mode === 'user' ? 'visible' : 'hidden';
   buildStrip();
 }
 
 function dist(a, b) { return Math.hypot(a.x - b.x, a.y - b.y); }
 
+// ===== 美肌・画質の設定 =====
+const BEAUTY  = Object.assign({ enabled: true, strength: 0.5, brighten: 0.1 }, CFG.beauty);
+const QUALITY = Object.assign({ camera: { width: 1920, height: 1080 }, maxWidth: 1440, jpeg: 0.95, sharpen: 0.35, contrast: 1.04, saturation: 1.05 }, CFG.quality);
+let beautyOn = BEAUTY.enabled !== false;
+
+// 顔のランドマーク番号（MediaPipe Face Landmarker の公式の並び）
+const LM_OVAL   = [10,338,297,332,284,251,389,356,454,323,361,288,397,365,379,378,400,377,152,148,176,149,150,136,172,58,132,93,234,127,162,21,54,103,67,109];
+const LM_EYE_L  = [249,390,373,374,380,381,382,362,398,384,385,386,387,388,466,263];
+const LM_EYE_R  = [7,33,246,161,160,159,158,157,173,133,155,154,153,145,144,163];
+const LM_LIPS   = [0,267,269,270,409,291,375,321,405,314,17,84,181,91,146,61,185,40,39,37];
+const LM_BROW_L = [276,283,282,295,285,336,296,334,293,300];
+const LM_BROW_R = [46,53,52,65,55,107,66,105,63,70];
+
+let beautyFaces = [], beautyMiss = 0;   // 美肌をかける顔の範囲（画面の座標）
+
+// 映像を画面いっぱいに（はみ出す部分は切って）広げるときの大きさと位置
+function geom(W, H, sw, sh) {
+  const s = Math.max(W / sw, H / sh);
+  return { cw: W, vw: sw, vh: sh, s, ox: (W - sw * s) / 2, oy: (H - sh * s) / 2 };
+}
+
 function detect(geom) {
-  faces = [];
-  if (!landmarker || vid.currentTime === lastVideoTime) return;
+  if (!landmarker || vid.currentTime === lastVideoTime) return;   // 新しい映像のときだけ調べる
   lastVideoTime = vid.currentTime;
   let res;
   try { res = landmarker.detectForVideo(vid, performance.now()); } catch (e) { return; }
   const { cw, vw, vh, s, ox, oy } = geom;
   const pt = l => ({ x: cw - (ox + l.x * vw * s), y: oy + l.y * vh * s });
+  const found = [], polys = [];
   for (const lm of (res.faceLandmarks || [])) {
     const top = pt(lm[10]), chin = pt(lm[152]), left = pt(lm[234]), right = pt(lm[454]);
     const eyes = pt(lm[ANCHOR_LM.eyes]), nose = pt(lm[ANCHOR_LM.nose]), mouth = pt(lm[ANCHOR_LM.mouth]);
     const w = dist(left, right);
     const ux = top.x - chin.x, uy = top.y - chin.y;
-    faces.push({
+    found.push({
       w, a: Math.atan2(ux, -uy),
       head_x: top.x,  head_y: top.y,
       eyes_x: eyes.x, eyes_y: eyes.y,
       nose_x: nose.x, nose_y: nose.y,
       mouth_x: mouth.x, mouth_y: mouth.y
     });
+    const poly = idx => idx.map(i => pt(lm[i]));
+    polys.push({ w, oval: poly(LM_OVAL),
+      holes: [poly(LM_EYE_L), poly(LM_EYE_R), poly(LM_LIPS), poly(LM_BROW_L), poly(LM_BROW_R)] });
   }
-  faces.sort((p, q) => p.head_x - q.head_x);
+  found.sort((p, q) => p.head_x - q.head_x);
+  faces = found;
+  // 一瞬だけ見失っても、美肌が点滅しないように少しのあいだ残す
+  if (polys.length) { beautyFaces = polys; beautyMiss = 0; }
+  else if (++beautyMiss > 3) beautyFaces = [];
 }
 
 // ===== 描画 =====
 // 画像を (x,y) に置く。origin='bottom' は画像の下端中央、'center' は中央が基準。
-function drawSprite(img, x, y, w, angle, alpha, origin, bobAmt, t, phase) {
+function drawSprite(g, img, x, y, w, angle, alpha, origin, bobAmt, t, phase) {
   if (!ready(img)) return;
   const h = w * img.naturalHeight / img.naturalWidth;
   const bob = bobAmt ? Math.abs(Math.sin(t * 3.2 + phase)) * h * 0.035 : 0;
   const sq = bobAmt ? 1 + Math.sin(t * 6.4 + phase) * 0.012 : 1;
-  ctx.save();
-  ctx.globalAlpha = alpha;
-  ctx.translate(x, y);
-  ctx.rotate(angle);
-  ctx.translate(0, -bob);
-  ctx.scale(1 / sq, sq);
-  ctx.drawImage(img, -w / 2, origin === 'bottom' ? -h : -h / 2, w, h);
-  ctx.restore();
+  g.save();
+  g.globalAlpha = alpha;
+  g.translate(x, y);
+  g.rotate(angle);
+  g.translate(0, -bob);
+  g.scale(1 / sq, sq);
+  g.drawImage(img, -w / 2, origin === 'bottom' ? -h : -h / 2, w, h);
+  g.restore();
 }
 
-function drawStampOnFace(st, stamp, t, phase) {
+// k は、画面の座標を書き出し用の大きさに直す倍率（ライブ画面は1）
+function drawStampOnFace(g, st, stamp, k, t, phase) {
   const up = { x: Math.sin(st.a), y: -Math.cos(st.a) };
-  stamp.parts.forEach((part, k) => {
+  stamp.parts.forEach((part, i) => {
     const anchor = part.anchor || 'head';
-    const px = st[anchor + '_x'], py = st[anchor + '_y'];
-    const lift = (part.lift || 0) * st.w;
-    drawSprite(part.img, px + up.x * lift, py + up.y * lift, st.w * (part.scale || 0.5),
-      st.a, st.alpha, anchor === 'head' ? 'bottom' : 'center', part.bob, t, phase + k * 0.4);
+    const px = st[anchor + '_x'] * k, py = st[anchor + '_y'] * k, w = st.w * k;
+    const lift = (part.lift || 0) * w;
+    drawSprite(g, part.img, px + up.x * lift, py + up.y * lift, w * (part.scale || 0.5),
+      st.a, st.alpha, anchor === 'head' ? 'bottom' : 'center', part.bob, t, phase + i * 0.4);
   });
 }
 
-function updateStamps(t) {
-  if (!curStamp) return false;
+function stepStates() {
   const k = 0.35;
   for (let i = 0; i < faces.length; i++) {
     const f = faces[i];
@@ -418,22 +465,134 @@ function updateStamps(t) {
   for (let i = faces.length; i < states.length; i++) {
     if (states[i]) states[i].alpha = Math.max(0, states[i].alpha - 0.08);
   }
-  let any = false;
-  states.forEach((st, i) => {
-    if (st && st.alpha > 0.02) { drawStampOnFace(st, curStamp, t, i * 1.7); any = true; }
-  });
-  return any;
 }
 
-function drawFrame(cw, ch, frame) {
+function drawFrame(g, cw, ch, frame) {
   if (!frame || !ready(frame.img)) return;
   const im = frame.img;
   if (frame.fit === 'cover') {
     const s = Math.max(cw / im.naturalWidth, ch / im.naturalHeight);
     const w = im.naturalWidth * s, h = im.naturalHeight * s;
-    ctx.drawImage(im, (cw - w) / 2, (ch - h) / 2, w, h);
+    g.drawImage(im, (cw - w) / 2, (ch - h) / 2, w, h);
   } else {
-    ctx.drawImage(im, 0, 0, cw, ch);
+    g.drawImage(im, 0, 0, cw, ch);
+  }
+}
+
+// ----- 美肌：顔の肌だけを、縮小→拡大でふんわりぼかして重ねる（どのブラウザでも動く方法） -----
+const smCv = document.createElement('canvas'), mkCv = document.createElement('canvas');
+function tracePath(m, pts, f) {
+  pts.forEach((p, i) => { if (i) m.lineTo(p.x * f, p.y * f); else m.moveTo(p.x * f, p.y * f); });
+  m.closePath();
+}
+function drawBeauty(g, W, H, k, polys) {
+  if (!polys || !polys.length) return;
+  let fw = 0; polys.forEach(p => { fw = Math.max(fw, p.w * k); });
+  const ds = Math.min(10, Math.max(2, Math.round(fw / 60)));     // 顔が大きいほど、ぼかしも大きく
+  const sw = Math.ceil(W / ds), sh = Math.ceil(H / ds);
+  if (smCv.width !== sw || smCv.height !== sh) { smCv.width = mkCv.width = sw; smCv.height = mkCv.height = sh; }
+  const s = smCv.getContext('2d'), m = mkCv.getContext('2d');
+
+  // 1) 今の絵を小さくする（これが「ぼかした肌」になる）
+  s.globalCompositeOperation = 'source-over';
+  s.imageSmoothingEnabled = true; s.imageSmoothingQuality = 'high';
+  s.clearRect(0, 0, sw, sh);
+  s.drawImage(g.canvas, 0, 0, sw, sh);
+
+  // 2) 肌の範囲のマスク。目・眉・唇はくり抜いて、くっきりさを残す。縁は影でぼかす
+  const OFF = sw + 200;
+  m.setTransform(1, 0, 0, 1, 0, 0);
+  m.clearRect(0, 0, sw, sh);
+  m.shadowColor = '#000'; m.shadowBlur = 3; m.shadowOffsetX = OFF; m.shadowOffsetY = 0;
+  m.fillStyle = '#000';
+  m.translate(-OFF, 0);
+  polys.forEach(p => {
+    m.beginPath();
+    tracePath(m, p.oval, k / ds);
+    p.holes.forEach(h => tracePath(m, h, k / ds));
+    m.fill('evenodd');
+  });
+  m.setTransform(1, 0, 0, 1, 0, 0);
+  m.shadowColor = 'transparent'; m.shadowBlur = 0; m.shadowOffsetX = 0;
+
+  // 3) ぼかした絵を、マスクの形に切り抜く
+  s.globalCompositeOperation = 'destination-in';
+  s.drawImage(mkCv, 0, 0);
+  // 4) 肌をほんの少し明るく
+  if (BEAUTY.brighten > 0) {
+    s.globalCompositeOperation = 'source-atop';
+    s.fillStyle = 'rgba(255,248,240,' + BEAUTY.brighten + ')';
+    s.fillRect(0, 0, sw, sh);
+  }
+  s.globalCompositeOperation = 'source-over';
+
+  // 5) 元の絵の上に、強さを決めて重ねる
+  g.save();
+  g.globalAlpha = BEAUTY.strength;
+  g.imageSmoothingEnabled = true; g.imageSmoothingQuality = 'high';
+  g.drawImage(smCv, 0, 0, W, H);
+  g.restore();
+}
+
+// ----- 画質：撮影するときだけ、くっきり感・コントラスト・色の鮮やかさを整える -----
+function enhance(g, W, H) {
+  const { sharpen, contrast, saturation } = QUALITY;
+  if (!sharpen && contrast === 1 && saturation === 1) return;
+  const f = W >= 900 ? 3 : 2;                          // ぼかしの大きさ（細かい部分をくっきりさせる範囲）
+  const small = document.createElement('canvas');
+  small.width = Math.ceil(W / f); small.height = Math.ceil(H / f);
+  const sg = small.getContext('2d');
+  sg.imageSmoothingEnabled = true; sg.imageSmoothingQuality = 'high';
+  sg.drawImage(g.canvas, 0, 0, small.width, small.height);
+  const blurCv = document.createElement('canvas');
+  blurCv.width = W; blurCv.height = H;
+  const bg = blurCv.getContext('2d');
+  bg.imageSmoothingEnabled = true; bg.imageSmoothingQuality = 'high';
+  bg.drawImage(small, 0, 0, W, H);
+  const img = g.getImageData(0, 0, W, H), d = img.data;
+  const bl = bg.getImageData(0, 0, W, H).data;
+  for (let i = 0; i < d.length; i += 4) {
+    let r = d[i], gr = d[i + 1], b = d[i + 2];
+    if (sharpen) {
+      const dr = r - bl[i], dg = gr - bl[i + 1], db = b - bl[i + 2];
+      // 小さな差（ノイズ）はそのまま、はっきりした輪郭だけを強める
+      if (Math.abs(dr) + Math.abs(dg) + Math.abs(db) > 9) { r += dr * sharpen; gr += dg * sharpen; b += db * sharpen; }
+    }
+    const l = 0.299 * r + 0.587 * gr + 0.114 * b;
+    r = (l + (r - l) * saturation - 128) * contrast + 128;
+    gr = (l + (gr - l) * saturation - 128) * contrast + 128;
+    b = (l + (b - l) * saturation - 128) * contrast + 128;
+    d[i] = r; d[i + 1] = gr; d[i + 2] = b;             // 0〜255の範囲は自動で収まる
+  }
+  g.putImageData(img, 0, 0);
+}
+
+// 1枚の絵を組み立てる（ライブ画面でも、撮影した写真でも同じ処理を使う）
+// o: { src, sw, sh, mirror, stamp, frame, states, polys, beautyOn, fixed, hi }
+function renderScene(g, W, H, t, k, o) {
+  const gm = geom(W, H, o.sw, o.sh);
+  g.save();
+  g.imageSmoothingEnabled = true; g.imageSmoothingQuality = 'high';
+  if (o.mirror) { g.translate(W, 0); g.scale(-1, 1); }
+  g.drawImage(o.src, gm.ox, gm.oy, o.sw * gm.s, o.sh * gm.s);
+  g.restore();
+  if (o.hi) enhance(g, W, H);
+
+  if (o.mirror) {
+    if (o.beautyOn) drawBeauty(g, W, H, k, o.polys);
+    if (o.stamp) {
+      if (o.fixed) {
+        const p0 = o.stamp.parts[0];
+        drawSprite(g, p0.img, W * 0.5, H * 0.28, W * 0.4, Math.sin(t * 1.6) * 0.05, 1, 'bottom', p0.bob, t, 0);
+      } else {
+        o.states.forEach((st, i) => {
+          if (st && st.alpha > 0.02) drawStampOnFace(g, st, o.stamp, k, t, i * 1.7);
+        });
+      }
+    }
+    drawFrame(g, W, H, frontFrame);   // 内カメの固定フレームは、スタンプより手前に重ねる
+  } else {
+    drawFrame(g, W, H, o.frame);
   }
 }
 
@@ -444,31 +603,26 @@ function draw(now) {
   const cw = cv.width, ch = cv.height;
   const vw = vid.videoWidth, vh = vid.videoHeight;
   if (!vw || !vh) return;
-  const s = Math.max(cw / vw, ch / vh);
-  const ox = (cw - vw * s) / 2, oy = (ch - vh * s) / 2;
   const mirror = facing === 'user';
-
-  ctx.save();
-  if (mirror) { ctx.translate(cw, 0); ctx.scale(-1, 1); }
-  ctx.drawImage(vid, ox, oy, vw * s, vh * s);
-  ctx.restore();
+  let fixed = false;
 
   if (mirror) {
     if (landmarker) {
-      detect({ cw, vw, vh, s, ox, oy });
-      const any = updateStamps(t);
+      detect(geom(cw, ch, vw, vh));
+      stepStates();
+      const any = curStamp && states.some(st => st && st.alpha > 0.02);
       setStatus(any || !curStamp ? '' : '顔を映すとスタンプがつきます');
     } else if (landmarkerFailed) {
       setStatus('顔認識を読み込めませんでした（固定表示）');
-      if (curStamp) drawSprite(curStamp.parts[0].img, cw * 0.5, ch * 0.28, cw * 0.4, Math.sin(t * 1.6) * 0.05, 1, 'bottom', curStamp.parts[0].bob, t, 0);
+      fixed = true;
     } else {
       setStatus('顔認識を準備中…');
     }
-    drawFrame(cw, ch, frontFrame);   // 内カメの固定フレームは、スタンプより手前に重ねる
   } else {
     setStatus('');
-    drawFrame(cw, ch, curFrame);
   }
+  renderScene(ctx, cw, ch, t, 1, { src: vid, sw: vw, sh: vh, mirror, stamp: curStamp, frame: curFrame,
+    states, polys: beautyFaces, beautyOn: beautyOn && mirror, fixed, hi: false });
 }
 
 // ===== 操作 =====
@@ -580,27 +734,67 @@ $('flip').addEventListener('click', async () => {
 let lastBlob = null, lastURL = null, shotToken = 0;
 const snap = $('snap'), shot = $('shot'), saveBtn = $('save');
 
+$('beauty').addEventListener('click', () => {
+  beautyOn = !beautyOn;
+  $('beauty').setAttribute('aria-pressed', String(beautyOn));
+  $('beautyState').textContent = beautyOn ? 'ON' : 'OFF';
+});
+$('beauty').setAttribute('aria-pressed', String(beautyOn));
+$('beautyState').textContent = beautyOn ? 'ON' : 'OFF';
+
+// 今の映像を、カメラが出した大きさのまま確保する
+function freezeVideo() {
+  const c = document.createElement('canvas');
+  c.width = vid.videoWidth; c.height = vid.videoHeight;
+  c.getContext('2d').drawImage(vid, 0, 0);
+  return c;
+}
+
+// 保存用の、大きくて綺麗な写真を作る
+async function renderHiRes(frozen, sh) {
+  const a = cv.height / cv.width;
+  // 元の映像より大きくは作らない（引き伸ばしても綺麗にならないため）
+  const nativeW = Math.floor(Math.min(frozen.width, frozen.height / a));
+  const W = Math.max(cv.width, Math.min(QUALITY.maxWidth, nativeW));
+  const H = Math.round(W * a);
+  const c = document.createElement('canvas');
+  c.width = W; c.height = H;
+  renderScene(c.getContext('2d'), W, H, sh.t, W / cv.width, { src: frozen, sw: frozen.width, sh: frozen.height,
+    mirror: sh.mirror, stamp: sh.stamp, frame: sh.frame, states: sh.states, polys: sh.polys, beautyOn: sh.beautyOn, fixed: sh.fixed, hi: true });
+  const blob = await new Promise(res => c.toBlob(res, 'image/jpeg', QUALITY.jpeg));
+  c.width = c.height = 0;                                  // メモリを手放す
+  return blob;
+}
+
 $('shutter').addEventListener('click', () => {
   if (!running) return;
   running = false;                       // 重い顔認識をすぐ止める
   const token = ++shotToken;
   lastBlob = null;
 
-  // 1) 今の画面をその場で確保する（ここで撮影が確定）
-  const blobPromise = new Promise(res => cv.toBlob(res, 'image/jpeg', 0.92));
+  // 1) 撮影した瞬間の映像・スタンプの位置・美肌の範囲を、その場で確保する
+  const mirror = facing === 'user';
+  const frozen = freezeVideo();
+  const shotState = { t: performance.now() / 1000, mirror, stamp: curStamp, frame: curFrame,
+    states: states.map(st => st && { ...st }), polys: beautyFaces, beautyOn: beautyOn && mirror,
+    fixed: mirror && !landmarker && landmarkerFailed };
+
+  // 2) すぐにプレビューを出す（まず今の画面の大きさで）
   snap.width = cv.width; snap.height = cv.height;
   snap.getContext('2d').drawImage(cv, 0, 0);
-
-  // 2) JPEGの変換を待たずに、すぐプレビューを出す
   const f = $('flash'); f.style.transition = 'none'; f.style.opacity = '.85';
   requestAnimationFrame(() => { f.style.transition = 'opacity .35s'; f.style.opacity = '0'; });
   shot.hidden = true; snap.hidden = false;
   $('preview').hidden = false; $('strip').hidden = true;
   saveBtn.disabled = true; saveBtn.classList.add('busy'); $('saveLabel').textContent = '保存の準備中…';
 
-  // 3) JPEGができたら、長押し保存もできる画像に差し替える
-  blobPromise.then(async blob => {
+  // 3) そのあとで、綺麗な大きい写真を作って差し替える
+  setTimeout(async () => {
     if (token !== shotToken) return;     // 撮り直し済みなら何もしない
+    let blob = null;
+    try { blob = await renderHiRes(frozen, shotState); } catch (e) { console.error(e); }
+    if (!blob) blob = await new Promise(res => snap.toBlob(res, 'image/jpeg', 0.92));   // うまくいかなければ、今の画面の大きさで保存
+    if (token !== shotToken) return;
     if (!blob) { saveBtn.classList.remove('busy'); $('saveLabel').textContent = '保存できませんでした'; return; }
     lastBlob = blob;
     if (lastURL) URL.revokeObjectURL(lastURL);
@@ -610,7 +804,7 @@ $('shutter').addEventListener('click', () => {
     if (token !== shotToken) return;
     shot.hidden = false; snap.hidden = true;
     saveBtn.disabled = false; saveBtn.classList.remove('busy'); $('saveLabel').textContent = '保存・共有';
-  });
+  }, 30);
 });
 
 $('retake').addEventListener('click', () => {
